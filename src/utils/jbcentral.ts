@@ -378,6 +378,31 @@ export type QuotaResult
 
 export type QuotaExec = (bin: string, args: string[]) => string;
 
+// The installer's `~/.local/bin/air` first, then the `air` of PATH, which
+// another tool of that name can shadow.
+export function defaultAirCandidates(
+    home: string = os.homedir(),
+    platform: NodeJS.Platform = process.platform,
+    exists: (file: string) => boolean = fs.existsSync
+): string[] {
+    const local = path.join(home, '.local', 'bin', platform === 'win32' ? 'air.exe' : 'air');
+    return exists(local) ? [local, 'air'] : ['air'];
+}
+
+// The first candidate that is JetBrains Air CLI: `air <version> (commit: <sha>, …)`.
+function findAirCli(exec: QuotaExec, candidates: readonly string[]): string | null {
+    for (const bin of candidates) {
+        try {
+            if ((exec(bin, ['--version']).split(/\r?\n/)[0] ?? '').includes(' (commit: ')) {
+                return bin;
+            }
+        } catch {
+            // Missing or another tool: the next candidate.
+        }
+    }
+    return null;
+}
+
 function runTextQuota(exec: QuotaExec, bin: string): QuotaResult {
     try {
         return { ok: true, output: exec(bin, ['quota']), format: 'text' };
@@ -390,9 +415,23 @@ function runTextQuota(exec: QuotaExec, bin: string): QuotaResult {
 
 // The quota CLI was renamed `jbcentral` → `central` (v1.0.0; migrated installs
 // keep a `jbcentral` compat symlink) and gained `quota --json` in v1.0.1.
-// Prefer the format-stable JSON output; degrade per failure mode. The 30s lock
-// caps the worst case (one extra spawn per fetch, v1.0.0 only).
-export function runQuotaCli(exec: QuotaExec): QuotaResult {
+// From v3.0.0 it is Air CLI: the binary is `air`, the command `limit --json`
+// (same payload), and `quota` is gone. An upgrade to Air leaves a `central`
+// wrapper that fails `quota`, so `air` goes first. Another tool is named `air`
+// too (air-verse/air starts a Go build on unknown arguments, Posit's R
+// formatter), so `air` gets `limit` only after its `--version` shows the
+// `(commit: …)` every JetBrains release prints; otherwise the `central` chain
+// runs. Prefer the format-stable JSON output; degrade per failure mode. The 30s
+// lock caps how often a fetch spawns these.
+export function runQuotaCli(exec: QuotaExec, airCandidates: readonly string[] = defaultAirCandidates()): QuotaResult {
+    const air = findAirCli(exec, airCandidates);
+    if (air) {
+        try {
+            return { ok: true, output: exec(air, ['limit', '--json']), format: 'json' };
+        } catch (err) {
+            return { ok: false, error: classifyQuotaError(err) };
+        }
+    }
     try {
         return { ok: true, output: exec('central', ['quota', '--json']), format: 'json' };
     } catch (err) {

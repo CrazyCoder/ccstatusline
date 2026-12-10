@@ -1,3 +1,4 @@
+import * as path from 'path';
 import {
     describe,
     expect,
@@ -8,6 +9,7 @@ import type { WidgetItem } from '../../types/Widget';
 import type {
     JbCentralCachedFields,
     JbCentralFetchIO,
+    QuotaExec,
     QuotaResult
 } from '../jbcentral';
 import {
@@ -15,6 +17,7 @@ import {
     computeDailyBudget,
     computePeriodElapsedPercent,
     computeResetInMs,
+    defaultAirCandidates,
     getJbCentralErrorMessage,
     hasJbCentralWidgets,
     parseJbCentralJson,
@@ -294,10 +297,74 @@ describe('parseJbCentralJson', () => {
 describe('runQuotaCli', () => {
     const enoent = () => Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' });
     const unknownFlag = () => Object.assign(new Error('exited 1'), { status: 1 });
+    // A machine with Central 2.x or older: no `air` on PATH.
+    const withoutAir = (exec: QuotaExec) => runQuotaCli((bin, args) => {
+        if (bin === 'air') {
+            throw enoent();
+        }
+        return exec(bin, args);
+    }, ['air']);
+
+    const AIR_VERSION = 'air 3.0.1-alpha.877 (commit: d0645fc, built: 2026-12-09T16:45:22Z)\n';
+
+    it('runs `air limit --json` once `air --version` shows Air CLI', () => {
+        const calls: [string, string[]][] = [];
+        const result = runQuotaCli((bin, args) => {
+            calls.push([bin, args]);
+            return args[0] === '--version' ? AIR_VERSION : '{"email":"a@b"}';
+        }, ['air']);
+        expect(result).toEqual({ ok: true, output: '{"email":"a@b"}', format: 'json' });
+        expect(calls).toEqual([['air', ['--version']], ['air', ['limit', '--json']]]);
+    });
+
+    it('reports an Air CLI failure without asking `central`', () => {
+        const calls: string[] = [];
+        const result = runQuotaCli((bin, args) => {
+            calls.push(`${bin} ${args[0]}`);
+            if (args[0] === '--version') {
+                return AIR_VERSION;
+            }
+            throw Object.assign(new Error('timed out'), { killed: true, signal: 'SIGTERM' });
+        }, ['air']);
+        expect(result).toEqual({ ok: false, error: 'timeout' });
+        expect(calls).toEqual(['air --version', 'air limit']);
+    });
+
+    it('never runs `limit` on another tool named air, and asks `central`', () => {
+        const calls: [string, string[]][] = [];
+        const result = runQuotaCli((bin, args) => {
+            calls.push([bin, args]);
+            if (bin === 'air') {
+                return 'air 0.7.1\n';
+            }
+            return '{"email":"a@b"}';
+        }, ['air']);
+        expect(result).toEqual({ ok: true, output: '{"email":"a@b"}', format: 'json' });
+        expect(calls).toEqual([['air', ['--version']], ['central', ['quota', '--json']]]);
+    });
+
+    it('finds the installer\'s air when another air comes first on PATH', () => {
+        const calls: [string, string[]][] = [];
+        const result = runQuotaCli((bin, args) => {
+            calls.push([bin, args]);
+            if (bin === 'air') {
+                return 'air 0.7.1\n';
+            }
+            return args[0] === '--version' ? AIR_VERSION : '{"email":"a@b"}';
+        }, ['/home/u/.local/bin/air', 'air']);
+        expect(result).toEqual({ ok: true, output: '{"email":"a@b"}', format: 'json' });
+        expect(calls).toEqual([['/home/u/.local/bin/air', ['--version']], ['/home/u/.local/bin/air', ['limit', '--json']]]);
+    });
+
+    it('lists the installer\'s air before the air of PATH', () => {
+        const local = path.join('H', '.local', 'bin', 'air.exe');
+        expect(defaultAirCandidates('H', 'win32', file => file === local)).toEqual([local, 'air']);
+        expect(defaultAirCandidates('H', 'linux', () => false)).toEqual(['air']);
+    });
 
     it('prefers `central quota --json` and reports the json format', () => {
         const calls: [string, string[]][] = [];
-        const result = runQuotaCli((bin, args) => {
+        const result = withoutAir((bin, args) => {
             calls.push([bin, args]);
             return '{"email":"a@b"}';
         });
@@ -307,7 +374,7 @@ describe('runQuotaCli', () => {
 
     it('re-runs `central quota` as text when --json is rejected (central 1.0.0)', () => {
         const calls: [string, string[]][] = [];
-        const result = runQuotaCli((bin, args) => {
+        const result = withoutAir((bin, args) => {
             calls.push([bin, args]);
             if (args.includes('--json')) {
                 throw unknownFlag();
@@ -320,7 +387,7 @@ describe('runQuotaCli', () => {
 
     it('falls back to `jbcentral quota` (text, no --json) when `central` is not installed', () => {
         const calls: [string, string[]][] = [];
-        const result = runQuotaCli((bin, args) => {
+        const result = withoutAir((bin, args) => {
             calls.push([bin, args]);
             if (bin === 'central') {
                 throw enoent();
@@ -333,7 +400,7 @@ describe('runQuotaCli', () => {
 
     it('does not retry when `central` times out', () => {
         const calls: string[] = [];
-        const result = runQuotaCli((bin) => {
+        const result = withoutAir((bin) => {
             calls.push(bin);
             throw Object.assign(new Error('timed out'), { killed: true, signal: 'SIGTERM' });
         });
@@ -342,12 +409,12 @@ describe('runQuotaCli', () => {
     });
 
     it('reports not-found when neither binary is installed', () => {
-        const result = runQuotaCli(() => { throw enoent(); });
+        const result = withoutAir(() => { throw enoent(); });
         expect(result).toEqual({ ok: false, error: 'not-found' });
     });
 
     it('surfaces a legacy-binary failure after the fallback', () => {
-        const result = runQuotaCli((bin) => {
+        const result = withoutAir((bin) => {
             if (bin === 'central') {
                 throw enoent();
             }
@@ -357,7 +424,7 @@ describe('runQuotaCli', () => {
     });
 
     it('surfaces the text re-run failure when both central invocations fail', () => {
-        const result = runQuotaCli((bin, args) => {
+        const result = withoutAir((bin, args) => {
             if (args.includes('--json')) {
                 throw unknownFlag();
             }
